@@ -1,6 +1,11 @@
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "graph_internal.h"
+#include "attention.h"
 #include "mlc_matrix.h"
 #include <errno.h>
+#include <locale.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +17,7 @@ enum operation {
     EXP, LOG, SQRT, RSQRT, ADD, SUB, MUL, DIV, POW,
     LINEAR, MATMUL, MM, BMM, TRANSPOSE, REVERSE, PERMUTE, SELECT, CAT,
     SUM, MEAN, LAYER_NORM, BATCH_NORM, SOFTMAX, LOG_SOFTMAX,
-    CONV, MAX_POOL, AVG_POOL, ADAPTIVE_AVG
+    CONV, MAX_POOL, AVG_POOL, ADAPTIVE_AVG, EMBEDDING, GATHER, ATTENTION
 };
 static const struct { const char *target; unsigned op; } operators[] = {
     {"clone.default",COPY}, {"detach.default",COPY}, {"alias.default",COPY},
@@ -33,7 +38,9 @@ static const struct { const char *target; unsigned op; } operators[] = {
     {"layer_norm.default",LAYER_NORM}, {"batch_norm.default",BATCH_NORM},
     {"softmax.int",SOFTMAX}, {"log_softmax.int",LOG_SOFTMAX},
     {"conv2d.default",CONV}, {"max_pool2d.default",MAX_POOL}, {"avg_pool2d.default",AVG_POOL},
-    {"adaptive_avg_pool2d.default",ADAPTIVE_AVG}
+    {"adaptive_avg_pool2d.default",ADAPTIVE_AVG},
+    {"embedding.default",EMBEDDING}, {"gather.default",GATHER},
+    {"scaled_dot_product_attention.default",ATTENTION}
 };
 
 static const mlc_json *arg(const mlc_json *inputs, const char *name) {
@@ -61,7 +68,19 @@ static float number(const mlc_json *a, float fallback) {
     if (!n) n = mlc_json_get(a, "as_int");
     if (!n || n->kind != MLC_JSON_NUMBER) return NAN;
     char *end;
-    float x = strtof(n->text, &end);
+    /* JSON always uses a decimal point. Do not change the host locale
+     * or the calling thread while compiling a graph. */
+#ifdef _WIN32
+    _locale_t numeric = _create_locale(LC_NUMERIC, "C");
+    if (!numeric) return NAN;
+    float x = _strtof_l(n->text, &end, numeric);
+    _free_locale(numeric);
+#else
+    locale_t numeric = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!numeric) return NAN;
+    float x = strtof_l(n->text, &end, numeric);
+    freelocale(numeric);
+#endif
     return *end ? NAN : x;
 }
 
@@ -138,10 +157,30 @@ static int binary(mg_step *s, const mlc_graph *g, const mlc_json *args) {
     if (!isfinite(s->alpha)) return 0;
     if (!s->w) {
         s->scalar = number(other, NAN);
+        s->m = s->y->count;
+        s->n = 1;
         return isfinite(s->scalar) && same(s->x, s->y->rank, s->y->shape);
     }
     size_t a = s->x->rank, b = s->w->rank;
-    return s->y->rank == (a > b ? a : b) && broadcast(s, a, b);
+    size_t rank = s->y->rank;
+    if (rank != (a > b ? a : b) || !broadcast(s, a, b)) return 0;
+    /* Collapse the longest suffix with unit or zero stride per operand.
+     * Only outer coordinates need division when executing this graph. */
+    s->m = 1;
+    while (s->batch && s->y->count) {
+        size_t d = s->batch - 1, width = s->y->shape[d];
+        if (width != 1) {
+            size_t left = s->map[d], right = s->map[rank + d];
+            if (s->m == 1) {
+                s->n = left;
+                s->k = right;
+            }
+            if (left != s->n * s->m || right != s->k * s->m) break;
+            s->m *= width;
+        }
+        --s->batch;
+    }
+    return 1;
 }
 
 static int matmul(mg_step *s) {
@@ -184,6 +223,9 @@ static int order(mg_step *s, const mlc_json *args) {
         size_t index = axis(arg(args, "index"), x->shape[u]);
         if (index == x->shape[u]) return 0;
         s->offset = index * product(x, u + 1, r);
+        s->batch = u;
+        s->from_end = mlc_json_get(arg(args, "index"), "as_int")->text[0] == '-';
+        s->n = s->from_end ? x->shape[u] - 1 - index : index;
     } else if (r != y->rank) return 0;
     if (s->op == TRANSPOSE) {
         u = axis(arg(args, "dim0"), r);
@@ -191,7 +233,7 @@ static int order(mg_step *s, const mlc_json *args) {
         if (u == r || v == r) return 0;
     }
     if (s->op == PERMUTE && (!dims || dims->count != r)) return 0;
-    s->map = calloc(2 * r + 1, sizeof(size_t));
+    s->map = calloc(3 * r + 1, sizeof(size_t));
     if (!s->map) return 0;
     for (size_t i = 0; i < y->rank; ++i) {
         size_t j = i;
@@ -200,8 +242,13 @@ static int order(mg_step *s, const mlc_json *args) {
         if (s->op == SELECT) j = i + (i >= u);
         if (s->op == PERMUTE) j = index_of(mlc_json_at(dims, i), r);
         if (j == r || s->map[r + j] || y->shape[i] != x->shape[j]) return 0;
-        s->map[r + j] = 1;
+        s->map[r + j] = i + 1;
         s->map[i] = product(x, j + 1, r);
+    }
+    if (s->op != SELECT) {
+        /* Overwrite the uniqueness marks with the source axes. Keep this
+         * information even for permutations of equal singleton dimensions. */
+        for (size_t i = 0; i < r; ++i) s->map[2*r + s->map[r+i]-1] = i;
     }
     return 1;
 }
@@ -236,6 +283,7 @@ static int reduction(mg_step *s, const mlc_json *args) {
     const mlc_json *dim = arg(args, "dim");
     const mlc_json *dims = mlc_json_get(dim, "as_ints");
     int keep = flag(arg(args, "keepdim"), 0);
+    s->keep = keep;
     if (keep < 0 || (dim && !dims && !mlc_json_get(dim, "as_none"))) return 0;
     s->map = calloc(x->rank + 1, sizeof(size_t));
     if (!s->map) return 0;
@@ -268,6 +316,7 @@ static int norm(mg_step *s, const mlc_graph *g, const mlc_json *args) {
         const mlc_json *dims = mlc_json_get(arg(args, "normalized_shape"), "as_ints");
         if (!dims || !dims->count || dims->count > x->rank) return 0;
         size_t first = x->rank - dims->count;
+        s->batch = first;
         for (size_t i = 0; i < dims->count; ++i) {
             size_t d;
             if (!mlc_json_size(mlc_json_at(dims, i), &d) || d != x->shape[first + i]) return 0;
@@ -276,12 +325,15 @@ static int norm(mg_step *s, const mlc_graph *g, const mlc_json *args) {
         return affine(s->w, dims->count, x->shape + first) &&
                affine(s->bias, dims->count, x->shape + first);
     }
-    if (x->rank < 2 || flag(arg(args, "training"), 1)) return 0;
-    s->mean = tensor(g, arg(args, "running_mean"));
-    s->var = tensor(g, arg(args, "running_var"));
+    s->training = flag(arg(args, "training"), 1);
+    s->momentum = number(arg(args, "momentum"), .1f);
+    if (x->rank < 2 || s->training < 0 || !isfinite(s->momentum) ||
+        !optional(g,arg(args, "running_mean"),&s->mean) ||
+        !optional(g,arg(args, "running_var"),&s->var)) return 0;
     s->n = x->shape[1];
     s->k = product(x, 2, x->rank);
-    return s->mean && s->var && same(s->mean, 1, &s->n) && same(s->var, 1, &s->n) &&
+    if ((!s->mean != !s->var) || (!s->mean && !s->training)) return 0;
+    return affine(s->mean,1,&s->n) && affine(s->var,1,&s->n) &&
            affine(s->w, 1, &s->n) && affine(s->bias, 1, &s->n);
 }
 
@@ -312,6 +364,7 @@ static int spatial(mg_step *s, const mlc_json *args) {
             return 0;
     } else if (s->m != s->n) return 0;
     int ceil_mode = flag(arg(args, "ceil_mode"), 0);
+    s->ceil_mode = ceil_mode;
     s->include_pad = flag(arg(args, "count_include_pad"), 1);
     if (ceil_mode < 0 || s->include_pad < 0) return 0;
     const mlc_json *div = arg(args, "divisor_override");
@@ -371,13 +424,16 @@ static int prepare(mg_step *s, const mlc_graph *g, const mlc_json *args) {
     if (s->op == COPY) return x->count == y->count;
     if (!same(x, y->rank, y->shape)) return 0;
     switch (s->op) {
-    case DROPOUT: return flag(arg(args, "train"), 1) == 0;
+    case DROPOUT:
+        s->training = flag(arg(args,"train"),1);
+        s->probability = number(arg(args,"p"),.5f);
+        return s->training >= 0 && mlc_dropout_mode(s->probability) != MLC_BAD_PROBABILITY;
     case GELU: {
         const mlc_json *a = arg(args, "approximate");
         if (!a) return 1;
         const char *style = mg_string(mlc_json_get(a, "as_string"));
         if (!style) return 0;
-        if (!strcmp(style, "tanh")) s->op = GELU_TANH;
+        if (!strcmp(style, "tanh")) { s->op = GELU_TANH; s->approximate = 1; }
         else if (strcmp(style, "none")) return 0;
         return 1;
     }
@@ -388,12 +444,130 @@ static int prepare(mg_step *s, const mlc_graph *g, const mlc_json *args) {
     case SOFTMAX: case LOG_SOFTMAX: {
         size_t d = axis(arg(args, "dim"), x->rank);
         if (d == x->rank) return 0;
+        s->batch = d;
         s->n = x->shape[d];
         s->k = product(x, d + 1, x->rank);
         return 1;
     }
     default: return 1;
     }
+}
+
+/* Index rows are gathered in logical order. The same map scatters the
+ * adjoint, including repeated indices and frequency-scaled embeddings. */
+int mlc_index_run(const float *x, const size_t *dims, size_t rank,
+                  const int64_t *indices, const size_t *shape, size_t count, size_t axis,
+                  int embedding, size_t padding, size_t *frequency,
+                  float *y, float *dx, const float *dy) {
+    if (!x || !dims || !indices || (dy ? !dx : !y) ||
+        (embedding ? rank < 2 : (!shape || axis >= rank))) return MLC_INVALID;
+    size_t rows = dims[embedding ? rank-2 : axis], width = embedding ? dims[rank-1] : 1;
+    if (embedding) {
+        if (padding > rows || width > SIZE_MAX/sizeof(float)/(count ? count : 1) ||
+            (rows && width > SIZE_MAX/sizeof(float)/rows)) return MLC_INVALID;
+    } else {
+        size_t elements = 1, output = 1;
+        for (size_t j=0;j<rank;++j) {
+            if (!dims[j] || !shape[j] || (j != axis && shape[j] > dims[j]) ||
+                dims[j] > SIZE_MAX/sizeof(float)/elements ||
+                shape[j] > SIZE_MAX/sizeof(float)/output) return MLC_INVALID;
+            elements *= dims[j];
+            output *= shape[j];
+        }
+        if (output != count) return MLC_INVALID;
+    }
+    for (size_t i=0;i<count;++i) {
+        if (indices[i] < 0 || (uint64_t)indices[i] >= rows) return MLC_INVALID;
+        if (frequency) frequency[indices[i]] = 0;
+    }
+    if (frequency) for (size_t i=0;i<count;++i) ++frequency[indices[i]];
+    for (size_t i=0;i<count;++i) {
+        size_t row = (size_t)indices[i], offset = row*width;
+        if (!embedding) {
+            size_t pos = i, stride = 1;
+            offset = 0;
+            for (size_t j=rank;j--;) {
+                offset += (j == axis ? row : pos % shape[j])*stride;
+                pos /= shape[j];
+                stride *= dims[j];
+            }
+        }
+        if (!dy) memcpy(y+i*width,x+offset,width*sizeof(float));
+        else if (!embedding || row+1 != padding) {
+            float factor = frequency ? 1.0f/(float)frequency[row] : 1;
+            for (size_t j=0;j<width;++j) dx[offset+j] += factor*dy[i*width+j];
+        }
+    }
+    return MLC_OK;
+}
+
+static int lookup(mg_step *s, const mlc_graph *g, const mlc_json *args) {
+    int embedding = s->op == EMBEDDING;
+    const mlc_tensor *x = s->x = tensor(g,arg(args,embedding ? "weight" : "self"));
+    const mlc_tensor *ids = s->w = tensor(g,arg(args,embedding ? "indices" : "index"));
+    const mlc_tensor *y = s->y;
+    if (!x || !ids || flag(arg(args,embedding ? "sparse" : "sparse_grad"),0)) return 0;
+    if (!embedding) {
+        size_t dim = s->sequence.axis = axis(arg(args,"dim"),x->rank);
+        if (dim == x->rank || x->rank != ids->rank || !same(y,ids->rank,ids->shape)) return 0;
+        for (size_t j=0;j<x->rank;++j)
+            if (j != dim && ids->shape[j] > x->shape[j]) return 0;
+        return 1;
+    }
+    if (x->rank != 2 || y->rank != ids->rank+1 || y->shape[ids->rank] != x->shape[1] ||
+        memcmp(y->shape,ids->shape,ids->rank*sizeof(size_t))) return 0;
+    const mlc_json *pad = arg(args,"padding_idx");
+    if (pad) {
+        const mlc_json *n = mlc_json_get(pad,"as_int");
+        if (!n || n->kind != MLC_JSON_NUMBER) return 0;
+        if (strcmp(n->text,"-1")) {
+            size_t row;
+            if (!mlc_json_size(n,&row) || row >= x->shape[0]) return 0;
+            s->sequence.padding = row+1;
+        }
+    }
+    s->sequence.frequency = flag(arg(args,"scale_grad_by_freq"),0);
+    return s->sequence.frequency >= 0;
+}
+
+static mlc_attention_tensor attn_view(const mlc_tensor *t) {
+    if (!t) return (mlc_attention_tensor){0};
+    return (mlc_attention_tensor){t->rank,t->shape,t->data,NULL};
+}
+
+static mlc_attention attn_args(const mg_step *s) {
+    const mlc_graph_sequence *a = &s->sequence;
+    return (mlc_attention){.q=attn_view(s->x),.k=attn_view(s->w),.v=attn_view(s->bias),
+        .mask=attn_view(s->mask),.y=attn_view(s->y),.scale=a->scale,.has_scale=a->has_scale,
+        .causal=a->causal,.gqa=a->gqa,.boolean=a->boolean};
+}
+
+static int attention(mg_step *s, const mlc_graph *g, const mlc_json *args) {
+    s->x = tensor(g,arg(args,"query"));
+    s->w = tensor(g,arg(args,"key"));
+    s->bias = tensor(g,arg(args,"value"));
+    if (!s->x || !s->w || !s->bias || !optional(g,arg(args,"attn_mask"),&s->mask) ||
+        (s->mask && !s->mask->rank)) return 0;
+    /* Export shapes are bound here, so zero is a concrete extent. */
+    if (s->x->rank < 2 || s->w->rank < 2 || s->bias->rank < 2 ||
+        s->x->shape[s->x->rank-1] != s->w->shape[s->w->rank-1] ||
+        s->w->shape[s->w->rank-2] != s->bias->shape[s->bias->rank-2]) return 0;
+    mlc_graph_sequence *a = &s->sequence;
+    a->dropout = number(arg(args,"dropout_p"),0);
+    a->causal = flag(arg(args,"is_causal"),0);
+    a->gqa = flag(arg(args,"enable_gqa"),0);
+    a->boolean = s->mask && s->mask->boolean;
+    const mlc_json *scale = arg(args,"scale");
+    a->has_scale = scale && !mlc_json_get(scale,"as_none");
+    a->scale = a->has_scale ? number(scale,0) : 0;
+    if (!isfinite(a->scale) || a->gqa < 0 || a->causal < 0 ||
+        mlc_dropout_mode(a->dropout) == MLC_BAD_PROBABILITY) return 0;
+    mlc_attention config = attn_args(s);
+    size_t *shape = calloc(s->y->rank,sizeof(size_t));
+    if (!shape) return 0;
+    int ok = !mlc_attention_shape(&config,shape,&s->columns) && same(s->y,s->y->rank,shape);
+    free(shape);
+    return ok;
 }
 
 const char *mg_prepare(mg_step *s, const mlc_graph *g, const char *target, const mlc_json *args) {
@@ -403,6 +577,10 @@ const char *mg_prepare(mg_step *s, const mlc_graph *g, const char *target, const
     for (size_t i = 0; i < sizeof operators / sizeof *operators; ++i) {
         if (strcmp(target, operators[i].target)) continue;
         s->op = operators[i].op;
+        s->target = operators[i].target;
+        if (s->op == EMBEDDING || s->op == GATHER)
+            return lookup(s,g,args) ? NULL : "invalid indexed operation";
+        if (s->op == ATTENTION) return attention(s,g,args) ? NULL : "invalid attention";
         if (s->op == CAT) return concatenate(s, g, args) ? NULL : "invalid concatenation";
         const mlc_json *first = arg(args, "self");
         s->x = tensor(g, first ? first : arg(args, "input"));
@@ -435,26 +613,36 @@ static float unary(const mg_step *s, float a) {
     }
 }
 
-static float combine(const mg_step *s, float a, float b) {
+static inline void combine(const mg_step *s, const float *a, size_t sa,
+                           const float *b, size_t sb, float *out) {
     switch (s->op) {
-    case ADD: return a + s->alpha * b;
-    case SUB: return a - s->alpha * b;
-    case MUL: return a * b;
-    case DIV: return a / b;
-    default: return powf(a, b);
+    case ADD:
+        for (size_t i = 0; i < s->m; ++i) out[i] = a[i*sa] + s->alpha * b[i*sb];
+        break;
+    case SUB:
+        for (size_t i = 0; i < s->m; ++i) out[i] = a[i*sa] - s->alpha * b[i*sb];
+        break;
+    case MUL:
+        for (size_t i = 0; i < s->m; ++i) out[i] = a[i*sa] * b[i*sb];
+        break;
+    case DIV:
+        for (size_t i = 0; i < s->m; ++i) out[i] = a[i*sa] / b[i*sb];
+        break;
+    default:
+        for (size_t i = 0; i < s->m; ++i) out[i] = powf(a[i*sa], b[i*sb]);
     }
 }
 
 static void elementwise(const mg_step *s) {
     const mlc_tensor *x = s->x, *w = s->w, *y = s->y;
-    for (size_t i = 0; i < y->count; ++i) {
-        size_t left = x->count == y->count ? i : position(i, y->shape, s->map, y->rank);
-        float b = s->scalar;
-        if (w) {
-            size_t right = w->count == y->count ? i : position(i, y->shape, s->map + y->rank, y->rank);
-            b = w->data[right];
-        }
-        y->data[i] = combine(s, x->data[left], b);
+    for (size_t i = 0, row = 0; i < y->count; i += s->m, ++row) {
+        const float *a = x->data + (x->count == y->count ? i :
+            position(row, y->shape, s->map, s->batch));
+        const float *b = w ? w->data + (w->count == y->count ? i :
+            position(row, y->shape, s->map + y->rank, s->batch)) : &s->scalar;
+        if (!s->n) combine(s, a, 0, b, 1, y->data + i);
+        else if (!s->k) combine(s, a, 1, b, 0, y->data + i);
+        else combine(s, a, 1, b, 1, y->data + i);
     }
 }
 
@@ -469,12 +657,32 @@ static void multiply(const mg_step *s, unsigned threads) {
                        y->data + i*m*n, s->op == LINEAR ? MLC_MAT_TRANS_B : 0, threads);
     }
     if (s->bias)
-        for (size_t i = 0; i < y->count; ++i) y->data[i] += s->bias->data[i % n];
+        for (size_t i = 0; i < y->count; i += n)
+            for (size_t j = 0; j < n; ++j) y->data[i+j] += s->bias->data[j];
 }
 
 static void normalize(const mg_step *s) {
     const float *x = s->x->data;
     float *y = s->y->data;
+    if (s->op == BATCH_NORM && !s->mean) {
+        size_t stride = s->n*s->k, samples = s->y->count/s->n;
+        for (size_t c = 0; c < s->n; ++c) {
+            double mean = 0, var = 0;
+            for (size_t i = c*s->k; i < s->y->count; i += stride)
+                for (size_t j = i; j < i+s->k; ++j) mean += x[j];
+            mean /= samples;
+            for (size_t i = c*s->k; i < s->y->count; i += stride)
+                for (size_t j = i; j < i+s->k; ++j) {
+                    double d = x[j]-mean;
+                    var += d*d;
+                }
+            double inv = (s->w ? s->w->data[c] : 1) / sqrt(var/samples+s->alpha);
+            float shift = s->bias ? s->bias->data[c] : 0;
+            for (size_t i = c*s->k; i < s->y->count; i += stride)
+                for (size_t j = i; j < i+s->k; ++j) y[j] = (float)((x[j]-mean)*inv+shift);
+        }
+        return;
+    }
     if (s->op == BATCH_NORM) {
         for (size_t i = 0; i < s->y->count; i += s->k) {
             size_t c = (i / s->k) % s->n;
@@ -723,8 +931,22 @@ static void activate(void *context, size_t begin, size_t end) {
     for (size_t i = begin; i < end; ++i) y[i] = x[i] < 0 ? 0 : x[i];
 }
 
-void mg_execute(const mg_step *s, unsigned threads, float *scratch, mg_team *team) {
+int mg_execute(const mg_step *s, unsigned threads, float *scratch, mg_team *team) {
     const mlc_tensor *x = s->x, *y = s->y;
+    if (s->op == EMBEDDING || s->op == GATHER)
+        return mlc_index_run(x->data,x->shape,x->rank,s->w->indices,s->w->shape,s->w->count,
+                             s->sequence.axis,s->op == EMBEDDING,0,NULL,y->data,NULL,NULL);
+    if (s->op == ATTENTION) {
+        if (!s->w->count && !s->bias->count) {
+            memset(y->data,0,y->count*sizeof(float));
+            return MLC_OK;
+        }
+        if (!s->columns) return MLC_INVALID;
+        if (!scratch) return MLC_SHORT;
+        mlc_attention a = attn_args(s);
+        mlc_attention_run(&a,scratch,0,threads);
+        return MLC_OK;
+    }
     if (s->op == COPY || s->op == DROPOUT) memcpy(y->data, x->data, y->count * sizeof(float));
     else if (s->op == RELU) {
         if (!s->activation) mg_for(team,y->count,4096,activate,(void *)s);
@@ -756,4 +978,5 @@ void mg_execute(const mg_step *s, unsigned threads, float *scratch, mg_team *tea
     else if (s->op == CONV && s->batch && (!s->columns || scratch))
         convolution(s,threads,scratch,team);
     else image(s,team);
+    return MLC_OK;
 }

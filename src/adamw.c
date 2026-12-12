@@ -39,10 +39,58 @@ static inline __m128 finite4(__m128 x) {
 }
 #endif
 
+#ifdef MLC_AVX
+/* Eight independent float updates. The existing precise checker resumes
+ * at the first block with non-finite, negative or lost-moment candidates.
+ * No output is published until validation of the full array succeeds. */
+static MLC_AVX size_t update8(const mlc_adamw_config *c, const coefficients *p, size_t n,
+    float *restrict w, float *restrict m, float *restrict v, float *restrict maxv,
+    const float *g, int commit) {
+    const __m256 zero=_mm256_setzero_ps(),sign=_mm256_set1_ps(-0.f);
+    const __m256 limit=_mm256_set1_ps(FLT_MAX);
+    const float b1=(float)p->new_first,b2=(float)p->new_second;
+    size_t i=0;
+    for (;i+8<=n;i+=8) {
+        const __m256 w0=_mm256_loadu_ps(w+i),m0=_mm256_loadu_ps(m+i),v0=_mm256_loadu_ps(v+i);
+        const __m256 g0=_mm256_loadu_ps(g+i),d=g0*(float)p->gradient_scale;
+        const __m256 mi=c->flags==MLC_ADAMW_LERP ? m0+(d-m0)*b1 : m0*(float)c->beta1+b1*d;
+        const __m256 vi=v0*(float)c->beta2+b2*d*d;
+        const __m256 peak=maxv ? _mm256_loadu_ps(maxv+i):zero;
+        const __m256 hi=maxv ? _mm256_max_ps(peak,vi):vi;
+        const __m256 denom=_mm256_sqrt_ps(hi)/(float)p->correction+(float)c->epsilon;
+        const __m256 wi=w0*(float)p->retain-((float)p->rate*mi)/denom;
+        if (!commit) {
+            __m256 ok=_mm256_cmp_ps(v0,zero,_CMP_GE_OQ);
+            if (maxv) ok=_mm256_and_ps(ok,_mm256_and_ps(
+                _mm256_cmp_ps(peak,zero,_CMP_GE_OQ),_mm256_cmp_ps(peak,limit,_CMP_LE_OQ)));
+            ok=_mm256_and_ps(ok,_mm256_cmp_ps(_mm256_andnot_ps(sign,vi),limit,_CMP_LE_OQ));
+            ok=_mm256_and_ps(ok,_mm256_cmp_ps(_mm256_andnot_ps(sign,mi),limit,_CMP_LE_OQ));
+            ok=_mm256_and_ps(ok,_mm256_cmp_ps(_mm256_andnot_ps(sign,wi),limit,_CMP_LE_OQ));
+            const __m256 missing_v=_mm256_and_ps(_mm256_cmp_ps(hi,zero,_CMP_EQ_OQ),
+                _mm256_cmp_ps(_mm256_or_ps(g0,v0),zero,_CMP_NEQ_UQ));
+            const __m256 missing_m=_mm256_and_ps(_mm256_cmp_ps(_mm256_or_ps(mi,m0),zero,_CMP_EQ_OQ),
+                _mm256_cmp_ps(g0,zero,_CMP_NEQ_UQ));
+            if (_mm256_movemask_ps(_mm256_andnot_ps(_mm256_or_ps(missing_v,missing_m),ok))!=255)
+                break;
+        } else {
+            _mm256_storeu_ps(w+i,wi);
+            _mm256_storeu_ps(m+i,mi);
+            _mm256_storeu_ps(v+i,vi);
+            if (maxv) _mm256_storeu_ps(maxv+i,hi);
+        }
+    }
+    return i;
+}
+#endif
+
 static int update(const mlc_adamw_config *c, const coefficients *p, size_t n,
     float *restrict w, float *restrict m, float *restrict v, float *restrict maxv,
     const float *g, int commit) {
     size_t i=0;
+#ifdef MLC_AVX
+    if (c->flags!=MLC_ADAMW_MIXED && n>=8 && __builtin_cpu_supports("avx"))
+        i=update8(c,p,n,w,m,v,maxv,g,commit);
+#endif
 #ifdef MLC_SSE2
     for (;i+4<=n;i+=4) {
         const __m128 w0=_mm_loadu_ps(w+i),m0=_mm_loadu_ps(m+i),v0=_mm_loadu_ps(v+i);

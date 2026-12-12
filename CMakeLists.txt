@@ -45,14 +45,28 @@ if(MLC_BUILD_TORCH AND CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND EX
     set(mlc_llm_default ON)
 endif()
 option(MLC_BUILD_LLM "Build the Llama decoder (includes torch and matrix)" ${mlc_llm_default})
-if(MLC_BUILD_MATRIX OR MLC_BUILD_TORCH OR MLC_BUILD_LLM)
+set(mlc_native_default OFF)
+if(MLC_BUILD_TORCH AND CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mlc-native/CMakeLists.txt")
+    set(mlc_native_default ON)
+endif()
+option(MLC_BUILD_NATIVE "Build the native training graph (includes torch and matrix)" ${mlc_native_default})
+if(MLC_BUILD_MATRIX OR MLC_BUILD_TORCH OR MLC_BUILD_LLM OR MLC_BUILD_NATIVE)
     add_subdirectory(matrix)
 endif()
-if(MLC_BUILD_TORCH OR MLC_BUILD_LLM)
+if(MLC_BUILD_TORCH OR MLC_BUILD_LLM OR MLC_BUILD_NATIVE)
     add_subdirectory(torch)
 endif()
 if(MLC_BUILD_LLM)
     add_subdirectory(llm)
+endif()
+
+if(MLC_BUILD_NATIVE)
+    add_subdirectory(mlc-native)
+    install(TARGETS mlc_native EXPORT mlcTargets
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    install(FILES mlc-native/mlc_native.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 endif()
 
 option(MLC_BUILD_BENCHMARK "Build the standalone CPU benchmark" OFF)
@@ -67,6 +81,7 @@ install(TARGETS mlc EXPORT mlcTargets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(FILES include/mlc.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/mlc")
 set(mlc_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/mlc")
 install(EXPORT mlcTargets NAMESPACE mlc:: DESTINATION "${mlc_package_dir}")
 configure_package_config_file(cmake/mlcConfig.cmake.in

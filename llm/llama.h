@@ -31,6 +31,13 @@ typedef struct {
  * may close weights on return. Returns NULL on invalid layout or OOM. */
 MLC_LLM_API mlc_llama *mlc_llama_create(const mlc_weights *weights,
     const mlc_llama_config *config);
+/* Start an independent sequence sharing the immutable model. Copy only
+ * the first prefix cached tokens (zero starts empty). Returns NULL if the
+ * prefix is unavailable or allocation fails. The source is unchanged.
+ * Append with run(child, prefix, ...). Each handle has private logits and
+ * can be freed in any order. On platforms lacking atomic operations,
+ * serialize fork/free for all handles sharing the same weights. */
+MLC_LLM_API mlc_llama *mlc_llama_fork(const mlc_llama *source, size_t prefix);
 MLC_LLM_API void mlc_llama_free(mlc_llama *model);
 MLC_LLM_API size_t mlc_llama_vocab(const mlc_llama *model);
 

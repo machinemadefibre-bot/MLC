@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,13 +21,18 @@
 #endif
 
 enum { SCALAR = 1, SSE2, AVX2 };
+enum { ROW_BLOCK = 192 };
 typedef struct {
     const char *name;
     mlc_rows *single, *real;
     unsigned vector_bytes;
 } kernels;
 static const kernels backends[] = {
+#ifdef MLC_MATRIX_NEON
+    { "neon", mlc_neon_f32, mlc_neon_f64, 16 },
+#else
     { "scalar", mlc_scalar_f32, mlc_scalar_f64, 0 },
+#endif
 #ifdef MLC_MATRIX_SSE2
     { "sse2", mlc_sse2_f32, mlc_sse2_f64, 16 },
 #endif
@@ -168,9 +174,9 @@ static void parallel(const mlc_product *p, mlc_rows *run, unsigned requested,
     size_t rs = across ? p->m : step, cs = across ? step : p->n;
     /* Bound both A and B working sets once the grid provides enough
        independent tiles for dynamic scheduling on heterogeneous cores. */
-    size_t rows = (p->m+191)/192, columns = (p->n+127)/128;
+    size_t rows = (p->m+ROW_BLOCK-1)/ROW_BLOCK, columns = (p->n+127)/128;
     if (rows*columns >= 2u*count) {
-        rs = 192;
+        rs = ROW_BLOCK;
         cs = 128;
     }
     columns = (p->n+cs-1)/cs;
@@ -211,7 +217,9 @@ static int multiply(size_t m, size_t n, size_t k, const void *a, const void *b,
     if (flags & ~7u) return MLC_MAT_INVALID;
     if (!m || !n) return MLC_MAT_OK;
     const size_t limit = SIZE_MAX / elem;
-    if (m > limit/n || k > limit/m || k > limit/n) return MLC_MAT_OVERFLOW;
+    /* Small dimensions fit pairwise even including the element size. */
+    if ((m | n | k) > (limit >> (sizeof(size_t)*CHAR_BIT/2)) &&
+        (m > limit/n || k > limit/(m > n ? m : n))) return MLC_MAT_OVERFLOW;
     if (!c || (k && (!a || !b))) return MLC_MAT_INVALID;
     if (!k) {
         if (!(flags & MLC_MAT_ADD)) memset(c, 0, m*n*elem);
@@ -237,7 +245,13 @@ static int multiply(size_t m, size_t n, size_t k, const void *a, const void *b,
 #else
     (void)threads;
 #endif
-    run(&job, 0, m, 0, n);
+    /* Reuse A across column panels before streaming the next row block. */
+    size_t start = 0;
+    if (m > ROW_BLOCK && n > 32 && m*k > 262144) {
+        for (; m-start > ROW_BLOCK; start += ROW_BLOCK)
+            run(&job, start, start+ROW_BLOCK, 0, n);
+    }
+    run(&job, start, m, 0, n);
     return MLC_MAT_OK;
 }
 

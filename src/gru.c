@@ -18,12 +18,54 @@ static int shape(const mlc_gru *p, size_t t, size_t capacity, size_t *n) {
     return *n>capacity ? MLC_SHORT:MLC_OK;
 }
 
-/* Input projections are independent of the recurrent state. Pack four
+#ifdef MLC_AVX
+static MLC_AVX size_t project_steps8(const mlc_gru *l, size_t steps, const float *x, float *y) {
+    const size_t k=l->inputs,stride=5*l->state,rows=3*l->state;
+    enum { TILE=128 };
+    size_t t=0;
+    for (;t+8<=steps;t+=8) {
+        for (size_t col=0;col<k;col+=TILE) {
+            size_t n=k-col<TILE ? k-col:TILE;
+            __m256 packed[TILE];
+            const float *in=x+t*k+col;
+            size_t j=0;
+            for (;j+4<=n;j+=4) mlc_columns8(packed+j,in+j,k);
+            for (;j<n;++j) {
+                const float *p=in+j;
+                packed[j]=_mm256_set_ps(p[7*k],p[6*k],p[5*k],p[4*k],p[3*k],p[2*k],p[k],p[0]);
+            }
+            for (size_t i=0;i+4<=rows;i+=4) {
+                float *dst=y+t*stride+i;
+                __m256 z[4]={0},r[4];
+                if (col) mlc_columns8(z,dst,stride);
+                const float *w=l->wi+i*k+col;
+                for (j=0;j<n;++j)
+                    for (size_t s=0;s<4;++s) z[s]+=packed[j]*w[s*k+j];
+                if (col+n==k)
+                    for (size_t s=0;s<4;++s) z[s]+=l->bi[i+s];
+                mlc_transpose8(r,z);
+                for (size_t s=0;s<4;++s)
+                    _mm256_storeu2_m128(dst+(s+4)*stride,dst+s*stride,r[s]);
+            }
+        }
+        for (size_t i=rows/4*4;i<rows;++i)
+            for (size_t s=0;s<8;++s)
+                y[(t+s)*stride+i]=mlc_dot(0,l->wi+i*k,x+(t+s)*k,k)+l->bi[i];
+    }
+    return t;
+}
+#endif
+
+/* Input projections are independent of the recurrent state. Pack four or eight
  * time steps into lanes and reuse their columns across output rows. The
  * reduction for every lane still runs strictly in increasing column order. */
 static void project(const mlc_gru *l, size_t steps, const float *x, float *y) {
     const size_t h=l->state,k=l->inputs,stride=5*h;
     size_t t=0;
+#ifdef MLC_AVX
+    if (steps>=8 && h>=2 && __builtin_cpu_supports("avx"))
+        t=project_steps8(l,steps,x,y);
+#endif
 #ifdef MLC_SSE2
     enum { TILE=128 };
     for (;t+4<=steps;t+=4) {

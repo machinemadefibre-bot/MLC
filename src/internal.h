@@ -8,6 +8,10 @@
 # define MLC_SSE2 1
 # include <emmintrin.h>
 #endif
+#if defined(MLC_SSE2) && defined(__GNUC__)
+# include <immintrin.h>
+# define MLC_AVX __attribute__((target("avx")))
+#endif
 
 /* The writable spans precede all read-only spans. Empty spans are ignored.
  * Compare unsigned address differences, never one-past addresses. */
@@ -41,9 +45,55 @@ static inline float mlc_dot(float z, const float *a, const float *b, size_t n) {
     return z;
 }
 
+#ifdef MLC_AVX
+static inline MLC_AVX void mlc_transpose8(__m256 *q, const __m256 *p) {
+    __m256 a=_mm256_unpacklo_ps(p[0],p[1]),b=_mm256_unpackhi_ps(p[0],p[1]);
+    __m256 c=_mm256_unpacklo_ps(p[2],p[3]),d=_mm256_unpackhi_ps(p[2],p[3]);
+    q[0]=_mm256_shuffle_ps(a,c,0x44);
+    q[1]=_mm256_shuffle_ps(a,c,0xee);
+    q[2]=_mm256_shuffle_ps(b,d,0x44);
+    q[3]=_mm256_shuffle_ps(b,d,0xee);
+}
+
+static inline MLC_AVX void mlc_columns8(__m256 *q, const float *p, size_t stride) {
+    __m256 rows[4];
+    for (size_t i=0;i<4;++i)
+        rows[i]=_mm256_loadu2_m128(p+(i+4)*stride,p+i*stride);
+    mlc_transpose8(q,rows);
+}
+
+/* Transpose two independent 4x4 groups per register. A lane holds one
+ * output row, so additions remain in input order on every ISA. */
+static inline MLC_AVX size_t mlc_project8(size_t rows, size_t k, const float *w,
+        const float *bias, const float *x, float *y, unsigned last) {
+    size_t i=0;
+    for (;i+8<=rows;i+=8) {
+        __m256 b=bias ? _mm256_loadu_ps(bias+i) : _mm256_setzero_ps();
+        __m256 z=last ? _mm256_setzero_ps():b;
+        size_t j=0;
+        for (;j+4<=k;j+=4) {
+            __m256 q[4];
+            mlc_columns8(q,w+i*k+j,k);
+            for (size_t t=0;t<4;++t) z+=q[t]*x[j+t];
+        }
+        for (;j<k;++j) {
+            const float *p=w+i*k+j;
+            z+=_mm256_set_ps(p[7*k],p[6*k],p[5*k],p[4*k],p[3*k],p[2*k],p[k],p[0])*x[j];
+        }
+        if (last) z=_mm256_add_ps(z,b);
+        _mm256_storeu_ps(y+i,z);
+    }
+    return i;
+}
+#endif
+
 static inline void mlc_mv(size_t rows, size_t cols, const float *w,
     const float *b, const float *x, float *restrict y, unsigned bias_last) {
     size_t i=0;
+#ifdef MLC_AVX
+    if (rows>=8 && cols>=4 && __builtin_cpu_supports("avx"))
+        i=mlc_project8(rows,cols,w,b,x,y,bias_last);
+#endif
 #ifdef MLC_SSE2
     /* Use independent output lanes to retain the summation order. */
     for (;i+4<=rows;i+=4) {

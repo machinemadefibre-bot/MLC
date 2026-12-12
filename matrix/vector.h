@@ -69,6 +69,7 @@ static void FN(stream)(size_t n, size_t k, const T *a, const T *b, size_t stride
                        T *c, unsigned add) {
     size_t p=0;
     for (; p+8<=k; p+=8) {
+        const T *base = b+p*stride;
         V x[8];
         for (unsigned r=0; r<8; ++r) x[r]=BROADCAST(a+p+r);
         size_t j=0;
@@ -76,8 +77,8 @@ static void FN(stream)(size_t n, size_t k, const T *a, const T *b, size_t stride
             V u = (add || p) ? LOAD(c+j) : ZERO();
             V v = (add || p) ? LOAD(c+j+LANES) : ZERO();
             for (unsigned r=0; r<8; ++r) {
-                u = MADD(x[r],LOAD(b+(p+r)*stride+j),u);
-                v = MADD(x[r],LOAD(b+(p+r)*stride+j+LANES),v);
+                u = MADD(x[r],LOAD(base+r*stride+j),u);
+                v = MADD(x[r],LOAD(base+r*stride+j+LANES),v);
             }
             STORE(c+j,u);
             STORE(c+j+LANES,v);
@@ -85,7 +86,7 @@ static void FN(stream)(size_t n, size_t k, const T *a, const T *b, size_t stride
         for (; j<n; j+=LANES) {
             size_t len = n-j<LANES ? n-j : LANES;
             V u = (add || p) ? TAIL(c+j,len) : ZERO();
-            for (unsigned r=0; r<8; ++r) u=MADD(x[r],TAIL(b+(p+r)*stride+j,len),u);
+            for (unsigned r=0; r<8; ++r) u=MADD(x[r],TAIL(base+r*stride+j,len),u);
             PUT_TAIL(c+j,len,u);
         }
     }

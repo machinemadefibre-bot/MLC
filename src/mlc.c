@@ -70,6 +70,14 @@ int mlc_normalize(size_t n, float *x, const float *mean, const float *scale) {
     return MLC_OK;
 }
 
+#ifdef MLC_SSE2
+static inline __m128 residual4(const float *prediction, const float *target) {
+    const __m128 t=_mm_loadu_ps(target);
+    const __m128 valid=_mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.f),t),_mm_set1_ps(FLT_MAX));
+    return _mm_sub_ps(_mm_and_ps(valid,_mm_loadu_ps(prediction)),_mm_and_ps(valid,t));
+}
+#endif
+
 int mlc_huber(size_t n, const float *prediction, const float *target, float divisor,
               float *gradient, float *loss) {
     if (n>SIZE_MAX/sizeof(float)) return MLC_OVERFLOW;
@@ -81,13 +89,37 @@ int mlc_huber(size_t n, const float *prediction, const float *target, float divi
     int rc=MLC_CHECK(buffers,2);
     if (rc) return rc;
     float sum=0;
-    for (size_t i=0;i<n;++i) {
+    size_t i=0;
+#ifdef MLC_SSE2
+    /* Clipped gradients divided by a normal divisor cannot overflow.
+     * Preserve scalar summation order and validate before publishing. */
+    const __m128 one=_mm_set1_ps(1.f),half=_mm_set1_ps(.5f);
+    if (divisor>=FLT_MIN) for (;i+4<=n;i+=4) {
+        const __m128 d=residual4(prediction+i,target+i);
+        const __m128 a=_mm_andnot_ps(_mm_set1_ps(-0.f),d);
+        const __m128 small=_mm_cmplt_ps(a,one);
+        const __m128 e=_mm_and_ps(small,a);
+        const __m128 square=_mm_mul_ps(_mm_mul_ps(half,e),e);
+        float terms[4];
+        _mm_storeu_ps(terms,_mm_or_ps(square,_mm_andnot_ps(small,_mm_sub_ps(a,half))));
+        for (size_t j=0;j<4;++j) sum+=terms[j];
+    }
+#endif
+    for (;i<n;++i) {
         const float e=isfinite(target[i]) ? prediction[i]-target[i]:0.f;
         sum+=fabsf(e)<1.f ? .5f*e*e:fabsf(e)-.5f;
         if (divisor<1.f && !isfinite(fminf(fabsf(e),1.f)/divisor)) return MLC_NUMERIC;
     }
     if (!isfinite(sum)) return MLC_NUMERIC;
-    for (size_t i=0;i<n;++i) {
+    i=0;
+#ifdef MLC_SSE2
+    for (;i+4<=n;i+=4) {
+        const __m128 d=residual4(prediction+i,target+i);
+        const __m128 g=_mm_min_ps(one,_mm_max_ps(_mm_set1_ps(-1.f),d));
+        _mm_storeu_ps(gradient+i,_mm_div_ps(g,_mm_set1_ps(divisor)));
+    }
+#endif
+    for (;i<n;++i) {
         const float e=isfinite(target[i]) ? prediction[i]-target[i]:0.f;
         gradient[i]=(e>1.f ? 1.f:e< -1.f ? -1.f:e)/divisor;
     }

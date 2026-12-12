@@ -1,13 +1,27 @@
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L
+#endif
 #include "weights_internal.h"
 #include "weights_json.h"
+#include "../src/internal.h"
 #include <stdio.h>
 #include <math.h>
+#if defined(MLC_SSE2) && defined(__GNUC__) && !defined(__clang__)
+#include <immintrin.h>
+#define MW_F16C 1
+#endif
 #if defined(_WIN32)
 #include <windows.h>
+#include <io.h>
+#include <share.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#define MW_POSIX_MAP 1
 #endif
 
 struct mlc_weights {
     uint8_t *owned;
+    size_t mapped_bytes;
     mw_bytes graph;
     mlc_weight *items;
     mlc_weight **by_name;
@@ -44,12 +58,23 @@ const mlc_weight *mlc_weights_find(const mlc_weights *w, const char *name) {
     return NULL;
 }
 
+static void release_bytes(uint8_t *bytes, size_t mapped) {
+#ifdef _WIN32
+    if (mapped) { UnmapViewOfFile(bytes); return; }
+#elif defined(MW_POSIX_MAP)
+    if (mapped) { munmap(bytes,mapped); return; }
+#else
+    (void)mapped;
+#endif
+    free(bytes);
+}
+
 void mlc_weights_close(mlc_weights *w) {
     if (!w) return;
     for (size_t i = 0; i < w->count; ++i) free((void *)w->items[i].shape);
     free(w->items);
     free(w->by_name);
-    free(w->owned);
+    release_bytes(w->owned,w->mapped_bytes);
     free(w);
 }
 
@@ -262,7 +287,7 @@ static FILE *open_file(const char *path) {
     if (!wide) return NULL;
     FILE *file = NULL;
     if (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,wide,n))
-        file = _wfopen(wide,L"rb");
+        file = _wfsopen(wide,L"rb",_SH_DENYNO);
     free(wide);
     return file;
 #else
@@ -270,7 +295,24 @@ static FILE *open_file(const char *path) {
 #endif
 }
 
-int mlc_weights_load(const char *path, mlc_weights **out) {
+static uint8_t *map_file(FILE *file, size_t length) {
+#ifdef _WIN32
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(file));
+    HANDLE section = CreateFileMappingW(h,NULL,PAGE_READONLY,0,0,NULL);
+    if (!section) return NULL;
+    void *p = MapViewOfFile(section,FILE_MAP_READ,0,0,length);
+    CloseHandle(section);
+    return p;
+#elif defined(MW_POSIX_MAP)
+    void *p = mmap(NULL,length,PROT_READ,MAP_PRIVATE,fileno(file),0);
+    return p == MAP_FAILED ? NULL : p;
+#else
+    (void)file; (void)length;
+    return NULL;
+#endif
+}
+
+static int from_file(const char *path, mlc_weights **out, int map) {
     if (!out) return MLC_INVALID;
     *out = NULL;
     if (!path) return MLC_INVALID;
@@ -281,14 +323,34 @@ int mlc_weights_load(const char *path, mlc_weights **out) {
 #else
     int64_t n = fseek(file,0,SEEK_END) ? -1 : ftell(file);
 #endif
-    rewind(file);
-    uint8_t *buf = n > 0 && (uint64_t)n <= PTRDIFF_MAX ? malloc((size_t)n) : NULL;
-    int complete = buf && fread(buf,1,(size_t)n,file) == (size_t)n;
+    size_t length = n > 0 && (uint64_t)n <= PTRDIFF_MAX ? (size_t)n : 0;
+    uint8_t *buf = map && length ? map_file(file,length) : NULL;
+    size_t mapped = buf ? length : 0;
+    if (!buf && length) {
+        rewind(file);
+        buf = malloc(length);
+        if (buf && fread(buf,1,length,file) != length) {
+            free(buf);
+            buf = NULL;
+        }
+    }
     fclose(file);
-    int rc = complete ? mlc_weights_open(buf,(size_t)n,out) : MLC_SHORT;
-    if (rc) free(buf);
-    else (*out)->owned = buf;
+    if (!buf) return MLC_SHORT;
+    int rc = mlc_weights_open(buf,length,out);
+    if (rc) release_bytes(buf,mapped);
+    else {
+        (*out)->owned = buf;
+        (*out)->mapped_bytes = mapped;
+    }
     return rc;
+}
+
+int mlc_weights_load(const char *path, mlc_weights **out) {
+    return from_file(path,out,0);
+}
+
+int mlc_weights_map(const char *path, mlc_weights **out) {
+    return from_file(path,out,1);
 }
 
 static int swap_needed(const mlc_weight *t) {
@@ -316,42 +378,176 @@ int mlc_weight_copy(const mlc_weight *t, void *output, size_t capacity) {
     return MLC_OK;
 }
 
-static float half_to_float(uint16_t h) {
-    unsigned exp = (h >> 10) & 31, frac = h & 1023;
-    if (!exp) return (h & 0x8000 ? -(float)frac : (float)frac) * 0x1p-24f;
-    uint32_t bits = ((uint32_t)(h & 0x8000) << 16) |
-                    ((uint32_t)(exp == 31 ? 255 : exp+112) << 23) | (frac << 13);
-    float f;
-    memcpy(&f,&bits,4);
-    return f;
+static uint32_t widen_half(uint32_t h) {
+    uint32_t mag = h & 0x7fffu;
+    uint32_t bits = (mag << 13) + (112u << 23);
+    if (mag < 0x400u) {
+        float tiny = (float)mag * 0x1p-24f;
+        memcpy(&bits,&tiny,4);
+    } else if (mag >= 0x7c00u) bits |= 0x7f800000u;
+    return bits | ((h & 0x8000u) << 16);
 }
 
-static float convert(mlc_dtype type, const uint8_t *p, size_t n, int swap) {
-    union {
-        uint8_t b[8]; int8_t i8; int16_t i16; int32_t i32; int64_t i64;
-        uint16_t u16; uint32_t u32; uint64_t u64; double f64;
-    } x;
-    if (swap) for (size_t i = 0; i < n; ++i) x.b[i] = p[n-1-i];
-    else memcpy(x.b,p,n);
+/* Add half an ulp minus one plus the retained low bit. For half
+ * subnormals the hidden one participates, and the cut moves by 1..11
+ * bits. Handle overflow before that shift or any narrowing cast. */
+static uint16_t narrow_half(uint32_t x) {
+    uint32_t sign = (x >> 16) & 0x8000u, a = x & 0x7fffffffu;
+    if (a >= 0x47800000u) {
+        uint32_t payload = (a >> 13) & 0x3ffu;
+        return (uint16_t)(sign | 0x7c00u | (a > 0x7f800000u ? payload + !payload : 0u));
+    }
+    if (a < 0x38800000u) {
+        if (a <= 0x33000000u) return (uint16_t)sign;
+        unsigned shift = 126u - (a >> 23);
+        uint32_t frac = (a & 0x7fffffu) | 0x800000u;
+        frac += (1u << (shift-1)) - 1u + ((frac >> shift) & 1u);
+        return (uint16_t)(sign | (frac >> shift));
+    }
+    a -= 112u << 23;
+    return (uint16_t)(sign | ((a + 0xfffu + ((a >> 13) & 1u)) >> 13));
+}
+
+static uint16_t narrow_bfloat(uint32_t x) {
+    uint32_t hi = x >> 16;
+    if ((x & 0x7fffffffu) > 0x7f800000u)
+        return (uint16_t)(hi | !(hi & 0x7fu));
+    return (uint16_t)((x + 0x7fffu + (hi & 1u)) >> 16);
+}
+
+static void expand_scalar(mlc_dtype type, const uint8_t *src, float *restrict dst,
+                          size_t n, int swap) {
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t h;
+        memcpy(&h,src + 2*i,2);
+        if (swap) h = (uint16_t)((h >> 8) | (h << 8));
+        uint32_t bits = type == MLC_BF16 ? (uint32_t)h << 16 : widen_half(h);
+        memcpy(dst+i,&bits,4);
+    }
+}
+
+#ifdef MW_F16C
+/* F16C quiets signaling NaNs. Convert blocks containing NaNs with the
+ * bit-preserving path. Neither the old-CPU path nor its caller needs AVX. */
+__attribute__((target("avx,f16c")))
+static size_t expand_f16c(const uint8_t *src, float *dst, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m128i h;
+        memcpy(&h,src + 2*i,16);
+        __m128i mag = _mm_and_si128(h,_mm_set1_epi16(0x7fff));
+        if (_mm_movemask_epi8(_mm_cmpgt_epi16(mag,_mm_set1_epi16(0x7c00))))
+            expand_scalar(MLC_F16,src + 2*i,dst+i,8,0);
+        else _mm256_storeu_ps(dst+i,_mm256_cvtph_ps(h));
+    }
+    return i;
+}
+
+__attribute__((target("avx,f16c")))
+static size_t pack_f16c(const float *src, uint8_t *dst, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 x = _mm256_loadu_ps(src+i);
+        __m256 mag = _mm256_andnot_ps(_mm256_set1_ps(-0.f),x);
+        if (_mm256_movemask_ps(_mm256_cmp_ps(mag,_mm256_set1_ps(65504.f),_CMP_NLE_UQ))) {
+            for (size_t j = i; j < i+8; ++j) {
+                uint32_t bits;
+                memcpy(&bits,src+j,4);
+                uint16_t h = narrow_half(bits);
+                memcpy(dst + 2*j,&h,2);
+            }
+        } else {
+            __m128i h = _mm256_cvtps_ph(x,_MM_FROUND_TO_NEAREST_INT);
+            memcpy(dst + 2*i,&h,16);
+        }
+    }
+    return i;
+}
+#endif
+
+static void expand16(mlc_dtype type, const uint8_t *src, float *dst, size_t n, int swap) {
+    size_t i = 0;
+#ifdef MW_F16C
+    if (type == MLC_F16 && !swap && n >= 8 && __builtin_cpu_supports("f16c"))
+        i = expand_f16c(src,dst,n);
+#endif
+    if (i < n) expand_scalar(type,src + 2*i,dst+i,n-i,swap);
+}
+
+static int check16(mlc_dtype type, const void *half, const float *full, size_t n) {
+    if (type != MLC_F16 && type != MLC_BF16) return MLC_INVALID;
+    if (n > SIZE_MAX / sizeof(float)) return MLC_OVERFLOW;
+    const mlc_span spans[] = {{half,2*n},{full,MLC_BYTES(n)}};
+    return MLC_CHECK(spans,1);
+}
+
+int mlc_f16_to_f32(mlc_dtype type, const void *src, float *dst, size_t count) {
+    int rc = check16(type,src,dst,count);
+    if (!rc) expand16(type,src,dst,count,0);
+    return rc;
+}
+
+int mlc_f32_to_f16(mlc_dtype type, const float *src, void *dst, size_t count) {
+    int rc = check16(type,dst,src,count);
+    if (rc) return rc;
+    uint8_t *out = dst;
+    size_t i = 0;
+#ifdef MW_F16C
+    if (type == MLC_F16 && count >= 8 && __builtin_cpu_supports("f16c"))
+        i = pack_f16c(src,out,count);
+#endif
+    for (; i < count; ++i) {
+        uint32_t bits;
+        memcpy(&bits,src+i,4);
+        uint16_t h = type == MLC_BF16 ? narrow_bfloat(bits) : narrow_half(bits);
+        memcpy(out + 2*i,&h,2);
+    }
+    return MLC_OK;
+}
+
+/* Put the bytes at the start of a word and take the trailing bytes
+ * after reversal. This works for both host byte orders and short reads. */
+static inline void reversed(void *out, const uint8_t *src, size_t n) {
+    uint64_t word = 0;
+    memcpy(&word,src,n);
+#if defined(_MSC_VER)
+    word = _byteswap_uint64(word);
+#elif defined(__GNUC__)
+    word = __builtin_bswap64(word);
+#else
+    uint8_t *p = (uint8_t *)&word;
+    for (size_t j = 0; j < n; ++j) p[sizeof word-1-j] = src[j];
+#endif
+    memcpy(out,(uint8_t *)&word + sizeof word - n,n);
+}
+
+/* Dispatch once per contiguous run. A fixed-width memcpy accepts unaligned
+ * storage and lets the compiler lower native and reversed reads directly. */
+static void convert(mlc_dtype type, const uint8_t *p, float *out, size_t n, int swap) {
+#define READ_AS(T) do { \
+    for (size_t i = 0; i < n; ++i) { \
+        T x; \
+        const uint8_t *src = p + i*sizeof x; \
+        if (swap) reversed(&x,src,sizeof x); \
+        else memcpy(&x,src,sizeof x); \
+        out[i] = (float)x; \
+    } \
+} while (0)
     switch (type) {
-    case MLC_F16: return half_to_float(x.u16);
-    case MLC_BF16: {
-        uint32_t bits = (uint32_t)x.u16 << 16;
-        float f;
-        memcpy(&f,&bits,4);
-        return f;
+    case MLC_F64: READ_AS(double); break;
+    case MLC_I8:  READ_AS(int8_t); break;
+    case MLC_I16: READ_AS(int16_t); break;
+    case MLC_I32: READ_AS(int32_t); break;
+    case MLC_I64: READ_AS(int64_t); break;
+    case MLC_U16: READ_AS(uint16_t); break;
+    case MLC_U32: READ_AS(uint32_t); break;
+    case MLC_U64: READ_AS(uint64_t); break;
+    case MLC_BOOL:
+        for (size_t i = 0; i < n; ++i) out[i] = p[i] ? 1.f : 0.f;
+        break;
+    default: READ_AS(uint8_t); break;
     }
-    case MLC_F64: return (float)x.f64;
-    case MLC_I8:  return (float)x.i8;
-    case MLC_I16: return (float)x.i16;
-    case MLC_I32: return (float)x.i32;
-    case MLC_I64: return (float)x.i64;
-    case MLC_U16: return (float)x.u16;
-    case MLC_U32: return (float)x.u32;
-    case MLC_U64: return (float)x.u64;
-    case MLC_BOOL: return x.b[0] != 0;
-    default: return x.b[0];
-    }
+#undef READ_AS
 }
 
 int mlc_weight_f32(const mlc_weight *t, float *output, size_t capacity) {
@@ -361,18 +557,27 @@ int mlc_weight_f32(const mlc_weight *t, float *output, size_t capacity) {
     size_t bytes, width = mlc_dtype_size(t->dtype);
     int layout = gather(t,NULL,0,&bytes);
     if (layout < 0 || bytes/width != t->count) return MLC_INVALID;
-    int swap = swap_needed(t);
-    for (size_t i = 0; i < t->count; ++i) {
-        size_t pos = i;
-        if (layout == MLC_STRIDED) {
-            pos = 0;
-            size_t j = i;
-            for (size_t d = t->rank; d--;) {
-                pos += j % t->shape[d] * t->stride[d];
-                j /= t->shape[d];
-            }
+    if (!t->count) return MLC_OK;
+    const mlc_span spans[] = {{output,MLC_BYTES(t->count)},{t->storage,t->storage_bytes},
+        {t,sizeof *t},{t->shape,t->rank*sizeof(size_t)},{t->stride,t->rank*sizeof(size_t)}};
+    int rc = MLC_CHECK(spans,1);
+    if (rc) return rc;
+    int swap = width > 1 && swap_needed(t);
+    /* Resolve outer indices once per contiguous run, including transposed
+     * and broadcast views. gather has already checked all extent products. */
+    size_t outer = t->rank, run = 1;
+    while (outer && (t->shape[outer-1] == 1 || t->stride[outer-1] == run))
+        run *= t->shape[--outer];
+    for (size_t i = 0; i < t->count; i += run) {
+        size_t pos = t->offset, j = i/run;
+        for (size_t d = outer; d--;) {
+            pos += j % t->shape[d] * t->stride[d];
+            j /= t->shape[d];
         }
-        output[i] = convert(t->dtype,t->storage+(t->offset+pos)*width,width,swap);
+        const uint8_t *p = t->storage + pos*width;
+        if (t->dtype == MLC_F16 || t->dtype == MLC_BF16)
+            expand16(t->dtype,p,output+i,run,swap);
+        else convert(t->dtype,p,output+i,run,swap);
     }
     return MLC_OK;
 }

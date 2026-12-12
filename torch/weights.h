@@ -44,6 +44,10 @@ typedef struct {
  * open borrows the caller's immutable bytes until close. On error *out
  * is NULL. Neither entry point imports Python or invokes pickle globals. */
 MLC_TORCH_API int mlc_weights_load(const char *path, mlc_weights **out);
+/* Prefer a read-only file mapping, falling back to an owned copy when
+ * mapping is unavailable. The file must remain unchanged, including its
+ * length, through mlc_weights_close. Use load for a private snapshot. */
+MLC_TORCH_API int mlc_weights_map(const char *path, mlc_weights **out);
 MLC_TORCH_API int mlc_weights_open(const void *bytes, size_t length, mlc_weights **out);
 MLC_TORCH_API void mlc_weights_close(mlc_weights *weights);
 MLC_TORCH_API size_t mlc_weights_count(const mlc_weights *weights);
@@ -59,6 +63,13 @@ MLC_TORCH_API const uint8_t *mlc_weights_graph(const mlc_weights *weights, size_
 MLC_TORCH_API size_t mlc_dtype_size(mlc_dtype dtype);
 MLC_TORCH_API int mlc_weight_copy(const mlc_weight *weight, void *output, size_t bytes);
 MLC_TORCH_API int mlc_weight_f32(const mlc_weight *weight, float *output, size_t capacity);
+
+/* Native-endian MLC_F16 or MLC_BF16. The 16-bit buffer may be unaligned.
+ * Buffers are disjoint and borrowed. A count of zero needs no buffers.
+ * Widening preserves every bit. Narrowing rounds to nearest, ties to even,
+ * retaining the sign and high payload bits of NaNs (at least one set bit). */
+MLC_TORCH_API int mlc_f16_to_f32(mlc_dtype type, const void *src, float *dst, size_t count);
+MLC_TORCH_API int mlc_f32_to_f16(mlc_dtype type, const float *src, void *dst, size_t count);
 
 #ifdef __cplusplus
 }

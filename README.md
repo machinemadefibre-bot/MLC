@@ -1,416 +1,166 @@
-# MLC · CPU training and inference in C11
+# MLC
 
-Train a small network, save its graph and weights, and run it in a second
-C process. MLC 1.2.0 provides the CPU kernels, optimizer, model readers and
-inference APIs. The separate [MLC Native experiment](mlc-native/README.md)
-adds reverse-mode differentiation for graphs defined in C.
+MLC is a C11 library for training and running neural networks. Define a
+graph in C or import a supported PyTorch export. The default CPU build
+works offline. Only the PyTorch export step needs Python.
 
-The libraries build offline with a C11 compiler and platform math and thread
-libraries. Python and PyTorch are needed only to produce a PyTorch export.
-No pretrained weights are included.
+[中文指南 · 原生建模、训练与部署](docs/native.zh-CN.md)
 
-The [MIT License](LICENSE) covers both the MLC 1.2.0 libraries and the
-experimental MLC Native graph engine.
+## Why MLC?
 
-**中文快速入门**　[原生训练与部署](mlc-native/README.md) 演示如何用纯 C
-定义一张带分支的计算图，自动反向传播，保存模型，再在另一端加载预测。
-原生图和 PyTorch 导出图使用不同的执行接口。
+- **Train and deploy the same graph.** Define the forward pass and loss
+  once. MLC computes gradients across branches. For inference, select a
+  prediction node to skip the loss and gradient storage.
+- **Continue training across devices.** Checkpoints keep AdamW state,
+  input dimensions, BatchNorm statistics and the next Dropout frame.
+  A [four-step Transformer run](docs/validation.md#moving-a-transformer-checkpoint)
+  moved from an NVIDIA GPU to an Intel NPU, then an Intel GPU and CPU.
+  Only the linear projections ran on accelerators.
+- **Reuse a prompt across continuations.** The Llama decoder shares
+  weights and copies the requested prefix of its key/value cache.
+  In a [four-way Stories15M comparison](docs/benchmarks.md#four-continuations-from-one-llama-prompt)
+  on one logical CPU under Windows, median time fell from 157.6 to 68.2 ms and
+  median peak working set from 300 to 124 MiB.
 
-## Train and reload a model
+For a [32-token Stories15M prompt](docs/benchmarks.md#stories15m-on-cpu),
+MLC generated 33 tokens in a median 37.2 ms. llama.cpp b11552 took
+57.0 ms with Flash Attention off. Both used an eight-thread budget on a
+Core Ultra 7 356H. Automatic Flash Attention delivered the first token
+sooner on the longer 96-token prompt.
 
-Run the commands from the repository root with CMake 3.20+, Ninja and a C11
-compiler. They use a local static install and work in a POSIX shell or
-PowerShell with GCC on PATH. Use the `.exe` suffix on Windows if needed.
+## Try it
 
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_LIBDIR=lib
-cmake --build build --parallel
-cmake --install build --prefix "$PWD/sdk"
-
-cmake -S mlc-native -B native-build -G Ninja -DCMAKE_BUILD_TYPE=Release "-Dmlc_DIR=$PWD/sdk/lib/cmake/mlc"
-cmake --build native-build --parallel
-./native-build/fit_native train xor.safetensors
-./native-build/fit_native predict xor.safetensors
-```
-
-The [example](mlc-native/fit_native.c) fits the four XOR inputs, in order
-`(-1,-1)`, `(-1,1)`, `(1,-1)`, `(1,1)`. Expect four predictions close to
-**0, 1, 1, 0** from each command. Training starts from fixed initial values
-and replaces the named output file on success.
-
-```text
-X [1,4,2] → affine → tanh → Z ─┬─────────→ add → matmul → add bias → Y [1,4,1]
-                               └─→ Z × Z ──┘                          │
-target [1,4,1] ─────────────────────────────────────────────────────→ MSE
-```
-
-The same node `Z` feeds both branches. During backpropagation MLC Native
-adds the contributions from all three uses of `Z`. For the residual
-`Z + Z × Z`, the gradient arriving at `Z` is multiplied by `1 + 2 × Z`.
-The example defines only the forward graph and loss. One update with a
-training workspace and a configured AdamW optimizer takes three calls.
-
-```c
-#include "mlc_native.h"
-
-int update(mlc_workspace *work, const mlc_adamw_config *opt) {
-    int rc = mlc_forward(work, 1);
-    if (!rc) rc = mlc_backward(work, 1);
-    if (!rc) rc = mlc_step(work, opt);
-    return rc;
-}
-```
-
-For training, create a workspace with `LOSS` as the output and training
-enabled. For deployment, copy `xor.safetensors` to the target, build the
-same example there and run only `predict`. It loads the graph and parameters
-with `mlc_native_load` and selects `Y` as the output, skipping the target,
-loss and gradient storage. The application supplies the input and output
-node IDs. The `train` command saves only the graph and parameters.
-
-To continue training, use `checkpoint` for the first 200 steps and `resume`
-for another 200. Both commands save the model, output node, batch binding,
-AdamW moments, step count and hyperparameters. The application tracks the
-data position. Pending gradients are omitted. `predict` accepts either file type.
+From the repository root, use CMake 3.20 or newer and a C11 compiler.
 
 ```sh
-./native-build/fit_native checkpoint step200.safetensors
-./native-build/fit_native resume step200.safetensors step400.safetensors
-./native-build/fit_native predict step400.safetensors
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+./build/mlc-native/fit_native train xor.safetensors
+./build/mlc-native/fit_native predict xor.safetensors
 ```
 
-MLC Native uses contiguous float32 CPU tensors shaped `[batch, rows, columns]`.
-An input declared with `MLC_DYNAMIC_BATCH` can change its leading dimension
-via `mlc_workspace_set_batch` while retaining optimizer state. Reacquire views
-and refill inputs after resizing. Parameter shapes stay fixed.
+With a multi-configuration generator such as Visual Studio, use
+`.\build\mlc-native\Release\fit_native.exe` for the last two commands.
 
-Native autodiff covers matrix multiplication and affine layers with batch
-broadcasting, elementwise `ADD`, `SUB` and `MUL` with singleton-axis broadcasting,
-tanh, SiLU, full-tensor `SUM` and `MEAN`, and mean squared error on equal shapes.
-Use `mlc_backward_from` to supply an output gradient. The
-[PyTorch importer](torch/README.md) runs a separate set of static inference operators.
+[The example](mlc-native/fit_native.c) learns XOR in 200 updates.
+Both commands should print four predictions close to **0, 1, 1, 0**.
+`train` starts from fixed weights and replaces the named file. `predict`
+loads it in a fresh process and runs only the nodes needed for prediction.
+To keep the optimizer state for later training, use
+[`checkpoint` and `resume`](docs/guide.md#train-and-reload-a-model).
 
-### Reproduced XOR results
+## How a graph works
 
-These are numerical checks on four samples with 200 AdamW updates on one
-x86-64 host. The last column compares each original prediction with the
-result of loading the same file on the other operating system.
-
-| Training environment | Initial MSE | Final MSE | Max absolute prediction difference |
-| --- | ---: | ---: | ---: |
-| Windows, GCC UCRT 15.2 | 0.5 | 4.10e-11 | 2.38e-7 |
-| Linux, Ubuntu under WSL, GCC 13.3 | 0.5 | 4.16e-11 | 1.19e-7 |
-
-In a separate variable-batch test on these two x86-64 environments,
-resuming a step-7 checkpoint in either direction produced the same final
-file as 29 uninterrupted steps. Rounding can vary with the CPU and math
-library. ARM64 has not been validated. The current backends run on CPU only.
-
-## Choose an API
-
-| CMake target | Purpose | API |
-| --- | --- | --- |
-| `mlc::mlc` | Dense and recurrent layers, reverse passes, losses, AdamW and data transforms | [Core](include/mlc.h) |
-| `mlc::matrix` | Float and double matrix products, reusable packed weights and x86 runtime dispatch | [Matrix](matrix/mlc_matrix.h) |
-| `mlc::torch` | Read PyTorch weights and run supported static `.pt2` graphs in C | [Graph](torch/graph.h), [weights](torch/weights.h) |
-| `mlc::llm` | Run a Llama decoder with a reusable key/value cache | [Decoder](llm/llama.h), [checkpoint layout](llm/README.md) |
-
-The experimental [`mlc::native`](mlc-native/mlc_native.h) target is built
-separately in `mlc-native/` and links the installed SDK.
-
-The core works with caller-owned buffers. Its functions allocate no heap
-memory, create no threads and retain no pointers. Independent calls may
-run concurrently with disjoint writable buffers. The extensions manage
-their own packed weights, graphs, caches and working storage.
-
-## Use the installed SDK in your own project
-
-After the install above, create a directory named `demo` with these two
-files. The program evaluates `2x − 1` at `x = 3` and prints `5`.
-
-**`demo/main.c`**
+One branch of the XOR network computes `x + x²`. Here is that operation
+on its own. Node IDs are array indices. Reusing `X` in three places tells
+the backward pass to add all three contributions to its gradient.
 
 ```c
-#include <mlc.h>
+#include <mlc_native.h>
 #include <stdio.h>
 
 int main(void) {
-    const float w = 2, b = -1, x = 3;
-    const mlc_dense layer = {1, 1, &w, &b, MLC_LINEAR};
-    float y;
-    if (mlc_dense_forward(&layer, &x, &y, NULL) != MLC_OK) return 1;
-    printf("%g\n", y);
-    return 0;
+    enum { X, SQUARE, Y };
+    const mlc_node graph[] = {
+        {MLC_INPUT, 1, 1, 1},
+        {MLC_MUL, X, X, 0},
+        {MLC_ADD, X, SQUARE, 0}
+    };
+    mlc_native *model = NULL;
+    mlc_workspace *work = NULL;
+    int rc = mlc_native_create(graph, 3, &model);
+    if (!rc) rc = mlc_workspace_create(model, Y, 1, &work);
+    if (!rc) {
+        const mlc_view *x = mlc_workspace_tensor(work, X);
+        x->data[0] = 3;
+        rc = mlc_forward(work, 1);
+        if (!rc) rc = mlc_backward(work, 1);
+        if (!rc) printf("y=%g, dy/dx=%g\n",
+                        mlc_workspace_tensor(work, Y)->data[0], x->grad[0]);
+    }
+    mlc_workspace_free(work);
+    mlc_native_free(model);
+    return rc != MLC_OK;
 }
 ```
 
-**`demo/CMakeLists.txt`**
+This prints `y=12, dy/dx=7`. To run it, save the code as `demo/main.c`
+and put this in `demo/CMakeLists.txt`.
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
 project(demo LANGUAGES C)
-find_package(mlc 1.2 CONFIG REQUIRED)
+find_package(mlc CONFIG REQUIRED COMPONENTS native)
 add_executable(demo main.c)
-target_compile_features(demo PRIVATE c_std_11)
-target_link_libraries(demo PRIVATE mlc::mlc)
+target_link_libraries(demo PRIVATE mlc::native)
 ```
 
+Install the build from above, then compile the demo against that SDK.
+
 ```sh
-cmake -S demo -B demo-build -G Ninja "-Dmlc_DIR=$PWD/sdk/lib/cmake/mlc"
-cmake --build demo-build
+cmake --install build --config Release --prefix "$PWD/sdk"
+cmake -S demo -B demo-build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$PWD/sdk"
+cmake --build demo-build --config Release
 ./demo-build/demo
 ```
 
-To learn the same coefficients from data, use the included
-[training example](examples/fit.c). It computes the Huber loss, calls the
-dense backward pass and updates the slope and intercept with AdamW.
+For Visual Studio, run `.\demo-build\Release\demo.exe`.
 
-```sh
-cmake -S examples -B core-build -G Ninja -DCMAKE_BUILD_TYPE=Release "-Dmlc_DIR=$PWD/sdk/lib/cmake/mlc"
-cmake --build core-build
-./core-build/fit
-```
+## What you can build
 
-## Build options
+- **Train a model in C.** [MLC Native](docs/guide.md#native-tensors-and-operators)
+  differentiates layers such as linear projections, convolutions, pooling
+  and normalization. It also supports [embedding, gather and attention](docs/guide.md#tokens-and-attention).
+  Rebind input dimensions between batches without
+  resetting AdamW. The graph API is experimental.
+- **Bring a PyTorch model.** [Load weights or a `.pt2` export](docs/pytorch.md).
+  Compile an inference plan for specific input sizes or convert a compatible
+  graph for training. The [migration example](docs/pytorch.md#training-an-export)
+  updates an exported model using native autodiff.
+- **Embed individual kernels.** The [core](docs/guide.md#using-the-core-api)
+  runs dense and GRU layers with caller-owned buffers. The [matrix library](docs/guide.md#matrix-products)
+  can reuse packed weights and lets you set a thread budget.
+- **Generate text from token IDs.** The [Llama decoder](docs/llama.md)
+  lets several continuations share model weights and reuse a prompt prefix.
+  Supply a compatible checkpoint, a tokenizer and a sampling policy.
 
-Use `-DBUILD_SHARED_LIBS=ON` in a separate build directory for a shared
-library. On Windows put the installed `bin` directory on the process search
-path when running a shared-library client. On Linux make the installed
-library directory visible to the loader, including the dependencies of
-`libmlc_torch.so` and `libmlc_llm.so`. Use distinct installation prefixes for static and shared
-builds.
+## Device support
 
-Standalone builds enable all three extensions. When embedding with
-`add_subdirectory`, they default to off. Enable `MLC_BUILD_MATRIX` for
-matrix support, `MLC_BUILD_TORCH` to include the graph and weight reader,
-or `MLC_BUILD_LLM` for the decoder. Each option builds its prerequisites.
-For a core-only build set all three options to `OFF`.
+CPU is the default. [Optional OpenCL GPUs and Intel NPUs](docs/guide.md#optional-devices)
+run matrix products for native matmul, linear and affine layers, including
+their backward passes. Select a device explicitly per workspace. Other
+operators and AdamW stay on the CPU. OpenCL uses float32 arithmetic.
+The OpenVINO NPU path uses FP16 matrix products, including gradient products.
 
-To build the core directly from source, compile the C files in `src/` and add
-`include/` to the include search path. Link the system math library if
-required. Use precise floating-point semantics with contraction disabled.
-The CMake build supplies these options for MSVC, GCC and Clang.
+Small matrices can run faster on the CPU. In a [warm forward pass](docs/benchmarks.md#native-matrix-products)
+including transfers, an 8×8 linear layer took 0.2 µs on one CPU thread
+and 44 µs on an RTX 5060 Laptop GPU. At 1024×1024 the same comparison
+was 24.0 ms and 2.66 ms.
 
-## Import a PyTorch model
+## Safety and correctness
 
-Export a model once in Python, then load the resulting file in a C
-application. For an existing model use `torch.export.export` in evaluation
-mode with representative inputs and save the program with
-`torch.export.save`. To try the included linear example after installation,
-run the following from this source directory.
+Use model files from a source you trust. MLC reads supported tensor
+records without executing serialized Python functions. It checks shapes
+and buffer sizes supplied to the copy APIs. The reader does not authenticate
+files. Keep mapped files unchanged until close.
 
-```sh
-python torch/examples/export.py
-cmake -S torch/examples -B imported -DCMAKE_BUILD_TYPE=Release "-Dmlc_DIR=$PWD/sdk/lib/cmake/mlc"
-cmake --build imported --config Release
-./imported/fit_export
-```
+A workspace borrows its model. Free the workspace first and reacquire
+tensor views after resizing. When a [training pass](docs/guide.md#training-and-evaluation)
+updates shared BatchNorm buffers, give it exclusive access to the model.
+Check return codes before reading results.
+An accelerator error ends the current pass without a silent CPU retry.
 
-For a multi-configuration Windows build run
-`.\imported\Release\fit_export.exe` instead. The Python and C programs use the same
-input and report about 1.375 before an AdamW step and 1.361459 after it.
-The C example runs the exported graph twice and supplies the linear
-layer's reverse pass explicitly. Other models need their own derivatives
-for training. The graph executor handles static float32 inference on
-supported operators. A state dictionary or safetensors file supplies
-weights for an application that already defines the model structure.
-See the [migration guide](torch/README.md) for supported operations,
-data types, shape requirements and C examples.
+In a [SqueezeNet 1.1 comparison with PyTorch](docs/validation.md#squeezenet-11),
+the largest absolute output difference was `8.58e-6`. The input gradient
+had a relative L2 difference of `1.07e-3`. One near-zero ReLU input changed
+sign. [Validation notes](docs/validation.md) cover buffer ownership,
+checkpoint checks and how to compare your own model.
 
-For image inference, export a fixed-shape model in evaluation mode.
-The graph executor supports grouped and dilated 2D convolution and
-pooling. Use `mlc_graph_run(graph, threads)` to set the CPU thread budget.
+For the [Linux CPU graph build](docs/validation.md#branch-evidence), tests
+exercised 4,685 of 4,766 branch edges. Independent review showed 70 more
+were unreachable under the build's assumptions. That accounts for
+**99.77%** of those edges, with 11 still open.
 
-## Run a Llama decoder
+## License
 
-```cmake
-find_package(mlc 1.2 CONFIG REQUIRED COMPONENTS llm)
-target_link_libraries(my_app PRIVATE mlc::llm)
-```
-
-Include `<mlc/llm/llama.h>`. Load a compatible state dictionary with
-`mlc_weights_load`, then pass its handle and a matching `mlc_llama_config`
-to `mlc_llama_create`. Close the weight handle after construction.
-Pass the prompt IDs to `mlc_llama_run` with a zero prefix. For each next
-ID, reuse the same instance and pass the length of the cached prefix.
-Read or copy the returned logits before the next call. Free the instance
-with `mlc_llama_free`. The caller handles tokenization and sampling.
-The [decoder guide](llm/README.md) describes the supported attention,
-rotary embeddings, tensor names and dimensions.
-
-## Matrix products
-
-Request the extensions explicitly in the consuming CMake project.
-
-```cmake
-find_package(mlc REQUIRED COMPONENTS torch matrix)
-target_link_libraries(my_app PRIVATE mlc::torch mlc::matrix)
-```
-
-This example multiplies a 2 × 3 matrix by a 3 × 2 matrix. The output is
-`[58, 64, 139, 154]` in row-major order.
-
-```c
-#include <mlc_matrix.h>
-#include <stdio.h>
-
-int main(void) {
-    const float a[] = {1, 2, 3, 4, 5, 6};
-    const float b[] = {7, 8, 9, 10, 11, 12};
-    float c[4];
-    int rc = mlc_matmul_f32(2, 2, 3, a, b, c, 0, 1);
-    if (rc) return rc;
-    printf("%s %g %g %g %g\n", mlc_matrix_isa(), c[0], c[1], c[2], c[3]);
-    return 0;
-}
-```
-
-The final argument selects one thread here. Use zero for automatic
-parallelism or a positive number to bound it. For a fixed right operand,
-reuse an immutable `mlc_pack_f32` result with `mlc_apply_f32` and release
-it with `mlc_pack_free`. The double-precision functions use the `_f64`
-suffix. Matrix products can round differently across instruction sets.
-
-At runtime `mlc_matrix_isa()` reports `avx2+fma`, `sse2` or `scalar`.
-The x86 build keeps the AVX2/FMA kernels in separate translation units
-and selects them when the CPU and operating system support them. Use
-`-DMLC_MATRIX_AVX2=OFF` to keep SSE2 without AVX2, `-DMLC_SIMD=OFF` to
-disable explicit SIMD throughout the library, or `-DMLC_MATRIX_THREADS=OFF`
-for single-thread matrix products, graph execution and decoding.
-
-## Using the core API
-
-Include `<mlc.h>`. A function returns `MLC_OK` on success unless otherwise
-specified. `mlc_version()` returns a borrowed version string and
-`mlc_abi_version()` returns the ABI major. The core retains ABI 1.
-The header also provides compile-time version macros and C++ linkage guards.
-
-### Storage and errors
-
-Use contiguous arrays of floats and row-major matrices. All lengths count
-elements except byte parameters in `mlc_tensor_gather`. The caller provides
-valid, naturally aligned arrays with the documented extents. Extra SIMD
-alignment and tail padding are unnecessary. Every writable region must be
-disjoint from every other region unless the function permits in-place use.
-
-| Result | Meaning |
-| --- | --- |
-| `MLC_INVALID` | Missing required buffer, conflicting spans or invalid parameters |
-| `MLC_OVERFLOW` | A size or address range is not representable |
-| `MLC_SHORT` | The supplied storage or trace capacity is too small |
-| `MLC_NUMERIC` | The loss, normalization or optimizer detected an invalid numerical value |
-
-The layer primitives perform ordinary floating-point arithmetic and can
-propagate nonfinite values. Use finite input features and model parameters.
-The optimizer validates all proposed changes before updating its arrays.
-An optimizer call commits one parameter group. Applications that need a
-transaction spanning multiple groups manage that transaction externally.
-
-### Dense layers
-
-An `mlc_dense` describes an `outputs × inputs` weight matrix and an
-optional bias vector of length `outputs`. `mlc_dense_forward` maps one input
-vector to one output vector. Supply a slope array of length `outputs` for
-training or pass `NULL` to skip it.
-
-* `MLC_LINEAR` applies the affine map. `MLC_SILU` applies
-  `y = z * sigmoid(z)` with derivative `s * (1 + z * (1 - s))` for
-  `s = sigmoid(z)`.
-* `MLC_SILU_ALT` computes the equivalent derivative `s + y * (1 - s)`
-  with different rounding.
-* Combine an activation with `MLC_BIAS_LAST` to add the bias after the
-  dot product. The default initializes the accumulator with the bias.
-
-`mlc_dense_backward` accepts the upstream gradient and the stored slopes.
-A null slope means the upstream gradient already includes the activation
-derivative. The function **adds** to each non-null input, weight or bias
-gradient. Zero the selected arrays once per batch. The input vector is
-needed only for a weight gradient.
-
-### Recurrent sequences
-
-`mlc_gru` uses three stacked gates in reset, update and candidate order.
-For input width K and state width H, supply `wi[3H,K]`, `wh[3H,H]` and
-two bias vectors of length 3H. The candidate uses
-`tanh(input_affine + reset * recurrent_affine)`, including the recurrent
-bias inside the reset multiplier.
-
-1. Call `mlc_gru_trace_size(steps, H, &count)` to get the required number
-   of floats. Reuse a trace of that capacity across calls.
-2. Pass `x[steps,K]` to `mlc_gru_forward`. A null initial state selects
-   zeros. The final state starts at `trace + count - H`, including when
-   the sequence is empty.
-3. For training, supply the final-state gradient in a separate H-element
-   array `dh`. `mlc_gru_backward` consumes the trace and replaces `dh` with
-   the initial-state gradient. It adds to all four parameter gradients
-   and optionally to `dx[steps,K]`. Copy the final state first if needed
-   after the backward call.
-
-### Losses and optimization
-
-`mlc_huber` returns the sum of unit-threshold Huber losses and divides the
-gradient by the supplied positive divisor. Nonfinite targets contribute
-zero. The gradient may overwrite the prediction array exactly.
-`mlc_angle_loss` computes a weighted circular loss from a two-component
-direction vector in sine, cosine order and a target in radians. A zero
-vector is undefined and returns `MLC_NUMERIC`. The default uses half the
-squared distance between two double-precision unit vectors. Use
-`mlc_angle_loss_f32` to match an existing single-precision training
-trajectory. In that mode `1 - cosf(error)` can round to zero at small
-angles and a squared norm that underflows or overflows is a numeric error.
-
-`mlc_adamw` takes a one-based step number and a multiplicative gradient
-scale. Initialize both moment arrays to zero for a fresh optimizer.
-Pass a zero-initialized maximum second moment for AMSGrad or `NULL` for
-AdamW. The gradient is read-only. Use one call for a contiguous group
-whose parameters share an update count and hyperparameters.
-
-The default uses float arithmetic. `MLC_ADAMW_MIXED` uses double arithmetic
-with float moment storage. `MLC_ADAMW_LERP` updates the first moment with
-`m += (g - m) * (1 - beta1)`. Choose one rounding mode. Combine it with
-`MLC_ADAMW_COMPLEMENTS` to pass the new-sample coefficients directly.
-For example, `.1, .001` given this way preserve the exact double constants
-when computing new moments, which can affect the training trajectory.
-The usual retention coefficients have range [0, 1). Their complements
-have range (0, 1]. The latter use `log1p` and `expm1` for bias correction.
-If a nonzero moment rounds to zero and loses a weight update, the call
-returns `MLC_NUMERIC` with every array unchanged. Correct the scale or
-configuration and retry the same step. A zero gradient and underflow
-that leaves the stored weight unchanged are both permitted.
-
-### Data transforms
-
-`mlc_normalize` replaces each element with `(x - mean) / scale`.
-`mlc_tensor_gather` copies a rank-N view into a dense row-major destination.
-Pass element strides and a byte offset. A null destination validates the
-layout and returns the required byte count without reading the source.
-Success returns `MLC_DENSE` (0) or `MLC_STRIDED` (1). Rank zero denotes a
-scalar. Any zero dimension yields an empty result.
-
-## CPU benchmark
-
-```sh
-cmake -S . -B simd -DCMAKE_BUILD_TYPE=Release -DMLC_BUILD_BENCHMARK=ON
-cmake --build simd --config Release
-cmake -S . -B scalar -DCMAKE_BUILD_TYPE=Release -DMLC_BUILD_BENCHMARK=ON -DMLC_SIMD=OFF
-cmake --build scalar --config Release
-```
-
-Run `mlc_bench` from each build directory, or its `Release` subdirectory
-with multi-configuration generators. The benchmark uses deterministic
-synthetic data, one warm-up block and 21 timed blocks per case. Each
-reported time is per prediction or complete training update. Percentiles
-describe the block averages measured by the C runtime clock. Compare the
-checksums on the same toolchain before interpreting timings.
-
-Dense cases use 24 or 32 inputs, 32 SiLU outputs and batches of 16 for
-training. GRU cases use 14 or 70 inputs, 8 state values and 16 time steps.
-Training includes Huber loss, backward propagation and AdamW.
-
-This benchmark covers the core dense and GRU functions. The default core
-uses SSE2 on compilation targets that guarantee it, including ordinary
-x86-64. Other targets use the portable C path. Compiler auto-vectorization
-may apply in either build.
-The vector kernels parallelize independent rows and time-step projections,
-preserving the addition order within each dot product. Different system
-math libraries can round transcendental functions differently.
+[MIT](LICENSE)

@@ -1,9 +1,12 @@
-add_library(mlc_torch graph.c ops.c weights.c weights_zip.c weights_pickle.c weights_json.c)
+add_library(mlc_torch graph.c ops.c attention.c weights.c weights_zip.c weights_pickle.c weights_json.c)
 add_library(mlc::torch ALIAS mlc_torch)
 set_target_properties(mlc_torch PROPERTIES EXPORT_NAME torch C_STANDARD 11
     C_STANDARD_REQUIRED YES C_EXTENSIONS OFF C_VISIBILITY_PRESET hidden
     POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(mlc_torch PUBLIC mlc::mlc PRIVATE mlc::matrix)
+if(NOT MLC_SIMD)
+    target_compile_definitions(mlc_torch PRIVATE MLC_NO_SIMD)
+endif()
 if(MLC_SIMD AND MLC_MATRIX_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x86|i.86|X86)$")
     target_sources(mlc_torch PRIVATE image_avx2.c)
     target_compile_definitions(mlc_torch PRIVATE MLC_IMAGE_AVX2)
@@ -20,7 +23,7 @@ if(MLC_MATRIX_THREADS)
         target_compile_options(mlc_torch PRIVATE -pthread)
     endif()
 endif()
-foreach(header IN ITEMS graph.h weights.h)
+foreach(header IN ITEMS graph.h weights.h attention.h)
     configure_file(${header} "include/mlc/torch/${header}" COPYONLY)
 endforeach()
 target_include_directories(mlc_torch PUBLIC
@@ -41,4 +44,4 @@ install(TARGETS mlc_torch EXPORT mlcTargets
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-install(FILES graph.h weights.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/mlc/torch")
+install(FILES graph.h weights.h attention.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/mlc/torch")
