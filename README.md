@@ -66,14 +66,29 @@ enabled. For deployment, copy `xor.safetensors` to the target, build the
 same example there and run only `predict`. It loads the graph and parameters
 with `mlc_native_load` and selects `Y` as the output, skipping the target,
 loss and gradient storage. The application supplies the input and output
-node IDs. The file omits optimizer state, so loading it starts fresh moments
-for any further training.
+node IDs. The `train` command saves only the graph and parameters.
 
-The experiment supports static contiguous float32 CPU tensors with three
-axes (batch, rows, columns), matrix multiplication, affine, broadcast add
-and multiply, tanh, SiLU and mean squared error. Its autodiff applies only
-to native graphs. The [PyTorch importer](torch/README.md) runs a separate
-set of static inference operators.
+To continue training, use `checkpoint` for the first 200 steps and `resume`
+for another 200. Both commands save the model, output node, batch binding,
+AdamW moments, step count and hyperparameters. The application tracks the
+data position. Pending gradients are omitted. `predict` accepts either file type.
+
+```sh
+./native-build/fit_native checkpoint step200.safetensors
+./native-build/fit_native resume step200.safetensors step400.safetensors
+./native-build/fit_native predict step400.safetensors
+```
+
+MLC Native uses contiguous float32 CPU tensors shaped `[batch, rows, columns]`.
+An input declared with `MLC_DYNAMIC_BATCH` can change its leading dimension
+via `mlc_workspace_set_batch` while retaining optimizer state. Reacquire views
+and refill inputs after resizing. Parameter shapes stay fixed.
+
+Native autodiff covers matrix multiplication and affine layers with batch
+broadcasting, elementwise `ADD`, `SUB` and `MUL` with singleton-axis broadcasting,
+tanh, SiLU, full-tensor `SUM` and `MEAN`, and mean squared error on equal shapes.
+Use `mlc_backward_from` to supply an output gradient. The
+[PyTorch importer](torch/README.md) runs a separate set of static inference operators.
 
 ### Reproduced XOR results
 
@@ -86,8 +101,10 @@ result of loading the same file on the other operating system.
 | Windows, GCC UCRT 15.2 | 0.5 | 4.10e-11 | 2.38e-7 |
 | Linux, Ubuntu under WSL, GCC 13.3 | 0.5 | 4.16e-11 | 1.19e-7 |
 
-Rounding can vary with the CPU and math library. ARM64 has not been
-validated. The current backends run on CPU only.
+In a separate variable-batch test on these two x86-64 environments,
+resuming a step-7 checkpoint in either direction produced the same final
+file as 29 uninterrupted steps. Rounding can vary with the CPU and math
+library. ARM64 has not been validated. The current backends run on CPU only.
 
 ## Choose an API
 
