@@ -1,0 +1,62 @@
+cmake_minimum_required(VERSION 3.20)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    project(mlc_matrix LANGUAGES C)
+    set(mlc_matrix_standalone ON)
+endif()
+include(GNUInstallDirs)
+option(MLC_SIMD "Enable SIMD kernels on supported targets" ON)
+option(MLC_MATRIX_AVX2 "Compile the optional AVX2 and FMA kernels" ON)
+option(MLC_MATRIX_THREADS "Enable multithreaded matrix multiplication" ON)
+
+add_library(mlc_matrix matrix.c scalar.c)
+add_library(mlc::matrix ALIAS mlc_matrix)
+set_target_properties(mlc_matrix PROPERTIES EXPORT_NAME matrix C_STANDARD 11
+    C_STANDARD_REQUIRED YES C_EXTENSIONS OFF C_VISIBILITY_PRESET hidden
+    POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mlc_matrix PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+if(BUILD_SHARED_LIBS)
+    target_compile_definitions(mlc_matrix PRIVATE MLC_MATRIX_EXPORTS PUBLIC MLC_MATRIX_SHARED)
+endif()
+if(MSVC)
+    target_compile_options(mlc_matrix PRIVATE /W4 /fp:precise)
+elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(mlc_matrix PRIVATE -Wall -Wextra -ffp-contract=off)
+endif()
+if(MLC_MATRIX_THREADS)
+    target_compile_definitions(mlc_matrix PRIVATE MLC_MATRIX_THREADS)
+    if(NOT WIN32)
+        target_link_libraries(mlc_matrix PRIVATE -pthread)
+        target_compile_options(mlc_matrix PRIVATE -pthread)
+    endif()
+endif()
+
+if(MLC_SIMD AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x86|i.86|X86)$")
+    target_sources(mlc_matrix PRIVATE sse2.c)
+    target_compile_definitions(mlc_matrix PRIVATE MLC_MATRIX_SSE2)
+    if(MSVC)
+        if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+            set_source_files_properties(sse2.c PROPERTIES COMPILE_OPTIONS "/arch:SSE2")
+        endif()
+        set(mlc_avx2_flags /arch:AVX2)
+    else()
+        set_source_files_properties(sse2.c PROPERTIES COMPILE_OPTIONS "-msse2")
+        set(mlc_avx2_flags -mavx2 -mfma)
+    endif()
+    if(MLC_MATRIX_AVX2)
+        target_sources(mlc_matrix PRIVATE avx2.c)
+        target_compile_definitions(mlc_matrix PRIVATE MLC_MATRIX_AVX2)
+        set_source_files_properties(avx2.c PROPERTIES COMPILE_OPTIONS "${mlc_avx2_flags}")
+    endif()
+endif()
+
+install(TARGETS mlc_matrix EXPORT mlcTargets
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(FILES mlc_matrix.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+if(mlc_matrix_standalone)
+    install(EXPORT mlcTargets FILE mlc_matrixConfig.cmake NAMESPACE mlc::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/mlc_matrix")
+endif()

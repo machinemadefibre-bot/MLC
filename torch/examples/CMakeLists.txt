@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.20)
+project(mlc_torch_example LANGUAGES C)
+find_package(mlc REQUIRED COMPONENTS torch)
+add_executable(fit_export fit_export.c)
+target_compile_features(fit_export PRIVATE c_std_11)
+target_link_libraries(fit_export PRIVATE mlc::torch)

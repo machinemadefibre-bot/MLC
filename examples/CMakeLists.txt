@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.20)
+project(mlc_example LANGUAGES C)
+find_package(mlc 1 CONFIG REQUIRED)
+add_executable(fit fit.c)
+target_compile_features(fit PRIVATE c_std_11)
+target_link_libraries(fit PRIVATE mlc::mlc)
